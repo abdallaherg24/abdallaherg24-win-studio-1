@@ -1,0 +1,268 @@
+name: Persistent Windows Machine
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "مدة الجلسة بالدقائق قبل التبديل التلقائي (الحد الأقصى 335)"
+        required: false
+        default: "330"
+      auto_switch:
+        description: "التبديل التلقائي للجهاز الثاني عند انتهاء الوقت (true/false)"
+        required: false
+        default: "true"
+  repository_dispatch:
+    types: [switch-desktop]
+
+concurrency:
+  group: persistent-win-machine
+  cancel-in-progress: false
+
+jobs:
+  windows-desktop:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    env:
+      TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      GH_TOKEN: ${{ secrets.GH_PAT }}
+      SESSION_ENC_KEY: ${{ secrets.SESSION_ENC_KEY }}
+      DURATION_MIN: ${{ github.event.client_payload.duration_minutes || github.event.inputs.duration_minutes || '330' }}
+      AUTO_SWITCH: ${{ github.event.client_payload.auto_switch || github.event.inputs.auto_switch || 'true' }}
+      VAULT_REPO: "abdallaherg24/tt-session-vault"
+
+    steps:
+      - name: 1. Optimize Windows & Snapshot Base Programs
+        shell: pwsh
+        run: |
+          $services = @('SysMain', 'DiagTrack', 'WSearch', 'Spooler', 'wuauserv')
+          foreach ($s in $services) {
+            Stop-Service $s -Force -ErrorAction SilentlyContinue
+            Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
+          }
+          reg.exe add "HKLM\SOFTWARE\Microsoft\ServerManager" /v DoNotOpenServerManagerAtLogon /t REG_DWORD /d 1 /f 2>$null | Out-Null
+          New-Item -Path 'HKCU:\Software\Microsoft\ServerManager' -Force | Out-Null
+          Set-ItemProperty -Path 'HKCU:\Software\Microsoft\ServerManager' -Name 'DoNotOpenServerManagerAtLogon' -Type DWord -Value 1 -ErrorAction SilentlyContinue
+          New-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Force | Out-Null
+          Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Name 'VisualFXSetting' -Type DWord -Value 2 -ErrorAction SilentlyContinue
+
+          if (-not (Get-Command 7z -ErrorAction SilentlyContinue)) {
+            choco install 7zip -y --no-progress
+          }
+
+          New-Item -Path 'C:\Persist\ChromeData', 'C:\Persist\Downloads', 'C:\Persist\Desktop', 'C:\Persist\PF', 'C:\Persist\PF86', 'C:\Persist\TailscaleState', 'C:\Tools' -ItemType Directory -Force | Out-Null
+
+          # تسجيل قائمة البرامج الأساسية قبل استعادة برامجك
+          Get-ChildItem 'C:\Program Files' -Directory | Select-Object -ExpandProperty Name | Set-Content 'C:\Tools\base_pf.txt'
+          Get-ChildItem 'C:\Program Files (x86)' -Directory | Select-Object -ExpandProperty Name | Set-Content 'C:\Tools\base_pf86.txt'
+          $global:LASTEXITCODE = 0
+
+      - name: 2. Restore Full Machine State (IP + Chrome + Installed Apps + Logins)
+        shell: pwsh
+        run: |
+          $archive = "$env:TEMP\machine-state.7z"
+          gh release download machine-latest -R $env:VAULT_REPO -p "machine-state.7z" -O $archive 2>$null
+          if (Test-Path $archive) {
+            Write-Host "Restoring full machine state from vault..." -ForegroundColor Cyan
+            7z x $archive "-p$env:SESSION_ENC_KEY" "-oC:\" -y | Out-Null
+            Remove-Item $archive -Force
+
+            # استعادة أي برامج قمت بتثبيتها في Program Files
+            if (Test-Path 'C:\Persist\PF') {
+              robocopy 'C:\Persist\PF' 'C:\Program Files' /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            }
+            if (Test-Path 'C:\Persist\PF86') {
+              robocopy 'C:\Persist\PF86' 'C:\Program Files (x86)' /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            }
+
+            # استعادة بيانات وجلسات كل التطبيقات
+            if (Test-Path 'C:\Persist\AppDataRoaming') {
+              robocopy 'C:\Persist\AppDataRoaming' "$env:APPDATA" /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            }
+            if (Test-Path 'C:\Persist\AppDataLocal') {
+              robocopy 'C:\Persist\AppDataLocal' "$env:LOCALAPPDATA" /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            }
+
+            # استعادة اختصارات سطح المكتب وإعدادات الريجستري
+            if (Test-Path 'C:\Persist\Desktop') {
+              robocopy 'C:\Persist\Desktop' 'C:\Users\runneradmin\Desktop' /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+            }
+            if (Test-Path 'C:\Persist\hkcu_software.reg') {
+              reg.exe import 'C:\Persist\hkcu_software.reg' 2>$null | Out-Null
+            }
+
+            Write-Host "Machine state restored successfully." -ForegroundColor Green
+          } else {
+            Write-Host "No previous machine state found. Initializing fresh machine." -ForegroundColor Yellow
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: 3. Configure Tailscale (Fixed IP) & Google Chrome
+        shell: pwsh
+        run: |
+          # 1. تثبيت Tailscale واستعادة هوية الجهاز لتثبيت الـ IP
+          $tsMsi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $tsMsi -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList "/i `"$tsMsi`" /qn /norestart" -Wait
+
+          $savedState = 'C:\Persist\TailscaleState\server-state.conf'
+          if (Test-Path $savedState) {
+            Stop-Service Tailscale -Force -ErrorAction SilentlyContinue
+            Start-Sleep 2
+            New-Item -Path 'C:\ProgramData\Tailscale' -ItemType Directory -Force | Out-Null
+            Copy-Item $savedState 'C:\ProgramData\Tailscale\server-state.conf' -Force
+          }
+          Start-Service Tailscale -ErrorAction SilentlyContinue
+
+          # 2. التأكد من وجود Google Chrome وضبط البروفايل الدائم ومجلد التنزيلات
+          $chromeExe = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path $chromeExe)) {
+            choco install googlechrome -y --no-progress --ignore-checksums
+          }
+
+          $prefsDir = 'C:\Persist\ChromeData\Default'
+          New-Item -Path $prefsDir -ItemType Directory -Force | Out-Null
+          $prefsFile = "$prefsDir\Preferences"
+          if (-not (Test-Path $prefsFile)) {
+            '{"download":{"default_directory":"C:\\Persist\\Downloads","prompt_for_download":false}}' | Set-Content $prefsFile -Encoding UTF8
+          }
+
+          $chromeArgs = '--user-data-dir="C:\Persist\ChromeData" --password-store=basic --disable-gpu --no-first-run --no-default-browser-check'
+
+          # جعل أي رابط يُفتح من التطبيقات الأخرى يفتح في نفس بروفايل Chrome الدائم
+          New-Item -Path 'HKCU:\Software\Classes\ChromeHTML\shell\open\command' -Force | Out-Null
+          Set-ItemProperty -Path 'HKCU:\Software\Classes\ChromeHTML\shell\open\command' -Name '(Default)' -Value "`"$chromeExe`" $chromeArgs --single-argument %1"
+
+          # إنشاء اختصارات سطح المكتب
+          $ws = New-Object -ComObject WScript.Shell
+          $sc1 = $ws.CreateShortcut('C:\Users\Public\Desktop\Google Chrome.lnk')
+          $sc1.TargetPath = $chromeExe
+          $sc1.Arguments = $chromeArgs
+          $sc1.Save()
+
+          $sc2 = $ws.CreateShortcut('C:\Users\Public\Desktop\My Downloads.lnk')
+          $sc2.TargetPath = 'C:\Persist\Downloads'
+          $sc2.Save()
+          $global:LASTEXITCODE = 0
+
+      - name: 4. Create Save & Switch Machine Scripts
+        shell: pwsh
+        run: |
+          @'
+          param([switch]$SwitchAfterSave)
+          $ErrorActionPreference = 'Continue'
+
+          Write-Host "Closing Chrome and user apps cleanly to flush sessions..." -ForegroundColor Cyan
+          Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force
+          Get-Process | Where-Object {
+            $_.MainWindowHandle -ne 0 -and $_.ProcessName -notin @('explorer', 'powershell', 'pwsh', 'cmd', 'conhost', 'WindowsTerminal')
+          } | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 3
+
+          # 1. حفظ هوية Tailscale
+          if (Test-Path 'C:\ProgramData\Tailscale\server-state.conf') {
+            Copy-Item 'C:\ProgramData\Tailscale\server-state.conf' 'C:\Persist\TailscaleState\server-state.conf' -Force
+          }
+
+          # 2. حفظ أي برامج جديدة تم تثبيتها في Program Files
+          $basePf = Get-Content 'C:\Tools\base_pf.txt' -ErrorAction SilentlyContinue
+          Get-ChildItem 'C:\Program Files' -Directory | Where-Object { $_.Name -notin $basePf -and $_.Name -notin @('Google', 'Tailscale') } | ForEach-Object {
+            robocopy $_.FullName "C:\Persist\PF\$($_.Name)" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+          }
+
+          $basePf86 = Get-Content 'C:\Tools\base_pf86.txt' -ErrorAction SilentlyContinue
+          Get-ChildItem 'C:\Program Files (x86)' -Directory | Where-Object { $_.Name -notin $basePf86 -and $_.Name -notin @('Google') } | ForEach-Object {
+            robocopy $_.FullName "C:\Persist\PF86\$($_.Name)" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+          }
+
+          # 3. حفظ بيانات وجلسات كل التطبيقات (بدون ملفات الكاش المؤقتة)
+          robocopy "$env:APPDATA" 'C:\Persist\AppDataRoaming' /MIR /XD Temp Cache "Code Cache" GPUCache CrashDumps "Service Worker" Caches Logs /XF *.tmp *.log Lockfile /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+          robocopy "$env:LOCALAPPDATA" 'C:\Persist\AppDataLocal' /MIR /XD Temp Cache "Code Cache" GPUCache CrashDumps "Service Worker" D3DSCache Packages Comms "Microsoft\Windows" "Microsoft\Edge" "Google\Chrome" SquirrelTemp /XF *.tmp *.log Lockfile IconCache* /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+
+          # 4. حفظ اختصارات سطح المكتب والريجستري
+          robocopy 'C:\Users\runneradmin\Desktop' 'C:\Persist\Desktop' /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+          reg.exe export HKCU\Software 'C:\Persist\hkcu_software.reg' /y 2>$null | Out-Null
+          $global:LASTEXITCODE = 0
+
+          # 5. تشفير ورفع الحالة الكاملة للخزنة
+          $archive = "$env:TEMP\machine-state.7z"
+          Remove-Item $archive -Force -ErrorAction SilentlyContinue
+          Write-Host "Packing & encrypting machine state..." -ForegroundColor Cyan
+          7z a -t7z -mx=1 "-p$env:SESSION_ENC_KEY" -mhe=on $archive "C:\Persist" | Out-Null
+
+          gh release view machine-latest -R $env:VAULT_REPO 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create machine-latest -R $env:VAULT_REPO --title "Persistent Machine State" --notes "Encrypted full Windows machine state" | Out-Null
+          }
+          Write-Host "Uploading state to vault..." -ForegroundColor Cyan
+          gh release upload machine-latest $archive -R $env:VAULT_REPO --clobber
+          Remove-Item $archive -Force -ErrorAction SilentlyContinue
+          Write-Host "Machine state saved!" -ForegroundColor Green
+
+          if ($SwitchAfterSave) {
+            $repo = $env:GITHUB_REPOSITORY.ToLower()
+            $other = if ($repo -eq 'abdallaherg24/abdallaherg24-win-studio-1') { 'abdallaherg24/abdallaherg24-win-studio-2' } else { 'abdallaherg24/abdallaherg24-win-studio-1' }
+            Write-Host "Starting next machine on $other..." -ForegroundColor Yellow
+            $body = @{ event_type = 'switch-desktop'; client_payload = @{ duration_minutes = $env:DURATION_MIN; auto_switch = $env:AUTO_SWITCH } } | ConvertTo-Json -Compress
+            Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$other/dispatches" `
+              -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" } `
+              -Body $body -ContentType "application/json"
+            Write-Host "Waiting 45s for next machine to boot, then releasing IP..." -ForegroundColor Cyan
+            Start-Sleep 45
+            Stop-Service Tailscale -Force -ErrorAction SilentlyContinue
+            Set-Content -Path 'C:\Tools\stop.flag' -Value '1'
+          } else {
+            Start-Process 'C:\Program Files\Google\Chrome\Application\chrome.exe' -ArgumentList '--user-data-dir="C:\Persist\ChromeData" --password-store=basic --disable-gpu --no-first-run --no-default-browser-check'
+          }
+          '@ | Set-Content 'C:\Tools\Sync-State.ps1' -Encoding UTF8
+
+          $ws = New-Object -ComObject WScript.Shell
+          $s1 = $ws.CreateShortcut('C:\Users\Public\Desktop\Save Machine Now.lnk')
+          $s1.TargetPath = 'powershell.exe'
+          $s1.Arguments = '-ExecutionPolicy Bypass -File C:\Tools\Sync-State.ps1'
+          $s1.Save()
+
+          $s2 = $ws.CreateShortcut('C:\Users\Public\Desktop\Save & Switch Machine.lnk')
+          $s2.TargetPath = 'powershell.exe'
+          $s2.Arguments = '-ExecutionPolicy Bypass -File C:\Tools\Sync-State.ps1 -SwitchAfterSave'
+          $s2.Save()
+          $global:LASTEXITCODE = 0
+
+      - name: 5. Start Tailscale & RDP
+        shell: pwsh
+        run: |
+          $pwd = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name 'runneradmin' -Password $pwd
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' | Disable-NetFirewallRule -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName 'Tailscale-RDP-Only' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Action Allow | Out-Null
+
+          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="gh-win-machine" --accept-dns=false
+          Start-Sleep 5
+          $ip = (& $ts ip -4).Trim()
+          Write-Host "==========================================" -ForegroundColor Green
+          Write-Host "FIXED RDP IP : $ip" -ForegroundColor Cyan
+          Write-Host "Username     : runneradmin" -ForegroundColor Cyan
+          Write-Host "==========================================" -ForegroundColor Green
+
+      - name: 6. Keep Alive & Auto-Switch at Time Limit
+        shell: pwsh
+        run: |
+          $mins = [int]$env:DURATION_MIN
+          if ($mins -gt 335) { $mins = 335 }
+          $end = (Get-Date).AddMinutes($mins)
+
+          while ((Get-Date) -lt $end) {
+            if (Test-Path 'C:\Tools\stop.flag') { break }
+            Start-Sleep 15
+          }
+
+          if (-not (Test-Path 'C:\Tools\stop.flag')) {
+            if ($env:AUTO_SWITCH -eq 'true') {
+              & 'C:\Tools\Sync-State.ps1' -SwitchAfterSave
+            } else {
+              & 'C:\Tools\Sync-State.ps1'
+            }
+          }
