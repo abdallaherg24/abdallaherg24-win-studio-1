@@ -183,7 +183,7 @@ jobs:
           function Exit-IfAborted {
             if (Test-Path "$($V.Relay)\abort.flag") { Log 'handoff was cancelled by the active VPS - nothing to do'; exit 0 }
           }
-          function Gh { param([string[]]$ArgList) Invoke-Native 'gh' $ArgList }
+          function Gh { param([string[]]$ArgList) Invoke-Native 'gh.exe' $ArgList }
           function Get-PartnerRepo {
             if ($env:PARTNER_REPO) { return $env:PARTNER_REPO }
             if ($env:GITHUB_REPOSITORY -ieq $env:REPO_1) { return $env:REPO_2 }
